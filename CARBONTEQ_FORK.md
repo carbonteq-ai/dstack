@@ -31,6 +31,30 @@ published migration histories intact while restoring a single `head` target.
 
 ## Maintained delta
 
+### Validate the currency spelling returned by Nebius
+
+Published component source `2e0fec596b9cb28d654fada5765c5b4f7d81897d`,
+tag `carbonteq-nebius-usd-2e0fec59`, supersedes the scoped-project
+candidate. Nebius returns lowercase `usd` and trims trailing zeros from
+decimal prices. The currency comparison in
+`src/dstack/_internal/core/backends/nebius/compute.py` accepts USD regardless
+of letter case. The finite decimal price must still equal the requested bid
+exactly. Retain the ownership, platform, active-state and scheduling checks
+on rebase. Regression tests in `src/tests/_internal/core/backends/nebius/test_compute.py`
+exercise normalized prices, foreign and malformed currency codes, and a
+price above the bid. The full matrix below passed 187 tests with SQLite,
+PostgreSQL, image readiness and the complete cloud provisioning module.
+
+With SDK 0.6.52, the old comparison rejected a freshly created policy.
+The new check accepted the same live policy with zero attached VMs.
+Deletion was confirmed by a subsequent Get returning `NOT_FOUND`. This
+probe covers only the policy lifecycle. The [Nebius network interface
+contract](https://docs.nebius.com/cli/reference/compute/instance/create)
+ties an automatically assigned static public address to interface deletion.
+An existing boot disk requires explicit deletion after the VM detaches it.
+For a VM canary, verify the interface, address allocation, disk and pricing
+policy are gone after termination. A stopped VM can still hold resources.
+
 ### Resolve explicit Nebius projects with scoped IAM access
 
 Published component source `9a741d7527bcca7e7bea193933ea4835a40095a7`,
