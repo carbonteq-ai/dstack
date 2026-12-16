@@ -31,6 +31,26 @@ published migration histories intact while restoring a single `head` target.
 
 ## Maintained delta
 
+### Resolve explicit Nebius projects with scoped IAM access
+
+The original backend used tenant-wide discovery even with an explicit
+`projects` list. The successor to the initial spot candidate reads only the
+specified projects via IAM `ProjectService.Get` in
+`src/dstack/_internal/core/backends/nebius/resources.py`. The configurator and
+the compute backend use the same lookup. They reject missing or inaccessible
+projects, unexpected IDs, missing regions, duplicate projects in a single
+region and any requested region without a configured project. Neither path
+falls back to listing the tenant on a failed read. Omitting `projects` retains
+the original default project discovery and its broader IAM requirements.
+`configurator.py` only loads fabric data when fabric IDs are configured.
+
+The matrix below includes scoped account tests in
+`src/tests/_internal/core/backends/nebius/test_compute.py` and
+`src/tests/_internal/server/routers/test_backends.py`. On rebase preserve the
+no-list behavior and separate region validation until upstream offers the same
+guarantees. A scoped project read does not establish quota, VM availability,
+or permission to create resources. Verify those separately.
+
 ### Enforce Nebius spot-only scheduling and per-GPU price limits
 
 Published source candidate `3519220a57a24e55677baaeeb49fda21b04a8a22` on

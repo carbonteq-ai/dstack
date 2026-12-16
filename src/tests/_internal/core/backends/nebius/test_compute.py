@@ -28,6 +28,7 @@ from dstack._internal.core.backends.nebius.models import (
     NebiusServiceAccountCreds,
 )
 from dstack._internal.core.errors import (
+    BackendInvalidCredentialsError,
     ConfigurationError,
     NoCapacityError,
     NotYetTerminated,
@@ -189,6 +190,52 @@ def provider(monkeypatch):
 
     provider.policies.get.side_effect = read_policy
     return provider
+
+
+class TestScopedProjects:
+    @pytest.fixture
+    def project_api(self, monkeypatch):
+        api = Mock()
+        monkeypatch.setattr(resources, "ProjectServiceClient", lambda sdk: api)
+        monkeypatch.setattr(resources, "TenantServiceClient", Mock(side_effect=AssertionError))
+        monkeypatch.setattr(resources.LOOP, "await_", lambda request: request)
+        api.list.side_effect = AssertionError("Listing all projects is forbidden")
+        return api
+
+    def test_config_and_compute_read_only_selected_projects(self, project_api, monkeypatch):
+        regions = {"project-a": "eu-south1", "project-b": "us-central1"}
+
+        def read_project(request, **kwargs):
+            assert kwargs["per_retry_timeout"] == resources.REQUEST_TIMEOUT
+            assert kwargs["auth_options"] == resources.REQUEST_AUTH_OPTIONS
+            return Mock(metadata=Mock(id=request.id), status=Mock(region=regions[request.id]))
+
+        project_api.get.side_effect = read_project
+        monkeypatch.setattr(resources, "make_sdk", lambda creds: Mock())
+        cfg = NebiusBackendConfigWithCreds(
+            creds=CREDS, projects=list(regions), regions=["eu-south1"]
+        )
+        configurator = NebiusConfigurator()
+        configurator.validate_config(cfg, default_creds_enabled=False)
+        backend = configurator.get_backend(configurator.create_backend("test", cfg)).compute()
+        assert backend._region_to_project_id == {"eu-south1": "project-a"}
+        assert [call.args[0].id for call in project_api.get.call_args_list] == list(regions) * 2
+        project_api.list.assert_not_called()
+
+    @pytest.mark.parametrize("code", [StatusCode.PERMISSION_DENIED, StatusCode.NOT_FOUND])
+    def test_access_failure_never_falls_back(self, project_api, code):
+        project_api.get.side_effect = RequestError(
+            RequestStatusExtended(code, "denied", [], "", "", [])
+        )
+        with pytest.raises(RequestError):
+            resources.get_region_to_project_id_map(Mock(), None, ["project-id"])
+        project_api.list.assert_not_called()
+
+    @pytest.mark.parametrize("ids", [[], ["  "], ["project-a"]])
+    def test_reject_invalid_or_mismatched_project(self, project_api, ids):
+        project_api.get.return_value = Mock(metadata=Mock(id="other-project"))
+        with pytest.raises(BackendInvalidCredentialsError):
+            resources.get_region_to_project_id_map(Mock(), None, ids)
 
 
 class TestNebiusCompute:

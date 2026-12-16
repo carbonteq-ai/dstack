@@ -340,6 +340,12 @@ class TestCreateBackend:
                     id="error-invalid-projects",
                 ),
                 pytest.param(
+                    {"projects": ["project-e00test"], "regions": ["eu-west1"]},
+                    [_nebius_project()],
+                    "must be covered by explicit Nebius projects",
+                    id="error-region-outside-projects",
+                ),
+                pytest.param(
                     {"projects": ["project-e00test0", "project-e00test1"]},
                     [
                         _nebius_project("project-e00test0", "non-default-project-0", "eu-north1"),
@@ -395,15 +401,26 @@ class TestCreateBackend:
                 "creds": FAKE_NEBIUS_SERVICE_ACCOUNT_CREDS,
                 **config_extra,
             }
-            with patch(
-                "dstack._internal.core.backends.nebius.resources.list_tenant_projects"
-            ) as projects_mock:
+            with (
+                patch(
+                    "dstack._internal.core.backends.nebius.resources.list_tenant_projects"
+                ) as projects_mock,
+                patch(
+                    "dstack._internal.core.backends.nebius.resources.get_configured_projects"
+                ) as configured_mock,
+            ):
                 projects_mock.return_value = mocked_projects
+                configured_mock.return_value = mocked_projects
                 response = await client.post(
                     f"/api/project/{project.name}/backends/create",
                     headers=get_auth_headers(user.token),
                     json=body,
                 )
+            if "projects" in config_extra:
+                projects_mock.assert_not_called()
+                configured_mock.assert_called_once()
+            else:
+                configured_mock.assert_not_called()
             if not error:
                 assert response.status_code == 200, response.json()
                 res = await session.execute(select(BackendModel))

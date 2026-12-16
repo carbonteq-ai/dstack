@@ -47,7 +47,7 @@ class NebiusConfigurator(
                 fields=[["creds"]],
                 details=str(e),
             )
-        valid_fabrics = get_all_infiniband_fabrics()
+        valid_fabrics = get_all_infiniband_fabrics() if config.fabrics else set()
         if invalid_fabrics := set(config.fabrics or []) - valid_fabrics:
             raise_invalid_credentials_error(
                 fields=[["fabrics"]],

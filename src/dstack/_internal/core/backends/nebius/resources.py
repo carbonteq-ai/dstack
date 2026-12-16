@@ -54,6 +54,7 @@ from nebius.api.nebius.compute.v1 import (
 )
 from nebius.api.nebius.iam.v1 import (
     Container,
+    GetProjectRequest,
     ListProjectsRequest,
     ListTenantsRequest,
     ProjectServiceClient,
@@ -147,17 +148,40 @@ def get_region_to_project_id_map(
 ) -> dict[str, str]:
     """Validate backend settings and build region->project_id map"""
 
+    if configured_project_ids is not None:
+        # A scoped service account can read each project without tenant-wide discovery.
+        # Do not fall back to the tenant defaults on a missing or inaccessible project.
+        projects = get_configured_projects(sdk, configured_project_ids)
+        return _get_region_to_configured_project_id_map(
+            projects, configured_project_ids, configured_regions
+        )
     projects = list_tenant_projects(sdk)
     if configured_regions:
         validate_regions(
             configured=set(configured_regions), available={p.status.region for p in projects}
         )
-    if configured_project_ids is not None:
-        return _get_region_to_configured_project_id_map(
-            projects, configured_project_ids, configured_regions
+    return _get_region_to_default_project_id_map(projects, configured_regions)
+
+
+def get_configured_projects(sdk: SDK, project_ids: list[str]) -> list[Container]:
+    if not project_ids or any(not project_id.strip() for project_id in project_ids):
+        raise_invalid_credentials_error([["projects"]], "Expected nonempty Nebius project IDs")
+    client = ProjectServiceClient(sdk)
+    projects = []
+    for project_id in project_ids:
+        project = LOOP.await_(
+            client.get(
+                GetProjectRequest(id=project_id),
+                per_retry_timeout=REQUEST_TIMEOUT,
+                auth_options=REQUEST_AUTH_OPTIONS,
+            )
         )
-    else:
-        return _get_region_to_default_project_id_map(projects, configured_regions)
+        if project.metadata.id != project_id or not project.status.region:
+            raise_invalid_credentials_error(
+                [["projects"]], "Nebius returned a mismatched project ID or missing region"
+            )
+        projects.append(project)
+    return projects
 
 
 def validate_regions(configured: set[str], available: set[str]) -> None:
@@ -222,23 +246,23 @@ def _get_region_to_default_project_id_map(
 
 
 def _get_region_to_configured_project_id_map(
-    all_tenant_projects: Iterable[Container],
+    projects: Iterable[Container],
     configured_project_ids: list[str],
     configured_regions: Optional[list[str]],
 ) -> dict[str, str]:
-    project_id_to_project = {p.metadata.id: p for p in all_tenant_projects}
+    project_id_to_project = {p.metadata.id: p for p in projects}
     region_to_project_id = {}
     for project_id in configured_project_ids:
         project = project_id_to_project.get(project_id)
         if project is None:
             raise_invalid_credentials_error(
-                ["projects"],
+                [["projects"]],
                 f"Configured project ID {project_id!r} not found in this Nebius tenancy",
             )
         duplicate_project_id = region_to_project_id.get(project.status.region)
         if duplicate_project_id:
             raise_invalid_credentials_error(
-                ["projects"],
+                [["projects"]],
                 (
                     f"Configured projects {project_id} and {duplicate_project_id}"
                     f" both belong to the same region {project.status.region}."
@@ -248,6 +272,10 @@ def _get_region_to_configured_project_id_map(
         region_to_project_id[project.status.region] = project_id
     if configured_regions:
         # only filter by region after validating all project IDs
+        if set(configured_regions) - region_to_project_id.keys():
+            raise_invalid_credentials_error(
+                [["regions"]], "Configured regions must be covered by explicit Nebius projects"
+            )
         return {
             region: project_id
             for region, project_id in region_to_project_id.items()
