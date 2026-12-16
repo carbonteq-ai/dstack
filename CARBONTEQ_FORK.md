@@ -33,10 +33,12 @@ published migration histories intact while restoring a single `head` target.
 
 ### Enforce Nebius spot-only scheduling and per-GPU price limits
 
-Candidate on `codex/nebius-spot-policy`, based on
-`e6f7c578b8554e3e7f5e1aeebc10c3b4e2cd0c83`. This change has no live
-provisioning evidence. The previously qualified component
-commit remains `fcf257da683879bd93d863c1d870ae8b549ff8fb`.
+Published source candidate `3519220a57a24e55677baaeeb49fda21b04a8a22` on
+`codex/nebius-spot-policy` under tag `carbonteq-nebius-spot-3519220a`.
+It builds on `e6f7c578b8554e3e7f5e1aeebc10c3b4e2cd0c83`. The tag identifies
+the component source. General use requires separate deployment and live
+qualification. The previously qualified component commit was
+`fcf257da683879bd93d863c1d870ae8b549ff8fb`.
 
 The base backend trusts the selected offer and sends a deprecated priority.
 It cannot enforce a backend-wide spot restriction or a maximum dynamic price.
