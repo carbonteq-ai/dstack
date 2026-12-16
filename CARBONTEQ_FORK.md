@@ -33,6 +33,11 @@ published migration histories intact while restoring a single `head` target.
 
 ### Resolve explicit Nebius projects with scoped IAM access
 
+Published component source `9a741d7527bcca7e7bea193933ea4835a40095a7`,
+tag `carbonteq-nebius-scoped-9a741d75`, supersedes the initial spot
+candidate for deployments using explicit project IDs. The full matrix
+below now passes 182 tests with both SQLite and PostgreSQL.
+
 The original backend used tenant-wide discovery even with an explicit
 `projects` list. The successor to the initial spot candidate reads only the
 specified projects via IAM `ProjectService.Get` in
@@ -129,7 +134,7 @@ To run the PostgreSQL variants with the SQLite tests, supply a local
 Docker daemon and append `--runpostgres`. For the complete cloud
 provisioning module, include the AWS and GCP extras and replace the
 single cloud provisioning case below with its entire test file.
-This matrix passed all 174 tests including PostgreSQL and image readiness.
+The initial spot candidate passed all 174 tests including PostgreSQL and image readiness.
 SDK serialization was exercised with mocked provider calls. Qualify each
 target platform with an authorized bounded canary before general use.
 Verify the provider's pricing policy and VM, interruption
