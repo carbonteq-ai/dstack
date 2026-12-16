@@ -78,7 +78,16 @@ class TestNebiusBackendConfig:
                     "backends": [
                         {
                             "type": "nebius",
-                            "creds": {"type": "service_account", "filename": str(creds_file)},
+                            "creds": {
+                                "type": "service_account",
+                                "filename": str(creds_file),
+                                "provisioning_precondition": {"bearer_token": "guard-token"},
+                            },
+                            "provisioning_precondition": {
+                                "url": "https://controller.example/v1/publications",
+                            },
+                            "spot_only": True,
+                            "spot_max_price_per_gpu": 2.0,
                         }
                     ],
                 }
@@ -97,6 +106,10 @@ class TestNebiusBackendConfig:
             backend_cfg = file_config_to_config(backend_file_cfg)
 
         assert backend_cfg.type == "nebius"
+        assert backend_cfg.spot_only is True
+        assert backend_cfg.spot_max_price_per_gpu == 2.0
+        assert backend_cfg.creds.provisioning_precondition.bearer_token == "guard-token"
+        assert backend_cfg.provisioning_precondition.ready_state == "verified"
         assert backend_cfg.creds.service_account_id == "serviceaccount-e00test"
         assert backend_cfg.creds.public_key_id == "publickey-e00test"
         assert (
@@ -141,6 +154,8 @@ class TestNebiusBackendConfig:
             backend_cfg = file_config_to_config(backend_file_cfg)
 
         assert backend_cfg.type == "nebius"
+        assert backend_cfg.spot_only is False
+        assert backend_cfg.spot_max_price_per_gpu is None
         assert backend_cfg.creds.service_account_id == "serviceaccount-e00test"
         assert backend_cfg.creds.public_key_id == "publickey-e00test"
         assert backend_cfg.creds.private_key_content == "TEST_PRIVATE_KEY"

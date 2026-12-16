@@ -30,6 +30,7 @@ from dstack._internal.core.models.profiles import (
 )
 from dstack._internal.core.models.provisioning_preconditions import (
     HTTPBearerCredentials,
+    HTTPImageReadinessConfig,
     ImageReadinessSnapshot,
     ImageReadinessState,
     ResolvedHTTPImageReadinessConfig,
@@ -877,8 +878,12 @@ class TestJobSubmittedWorker:
         )
         assert len(res.scalars().all()) == 1
 
+    @pytest.mark.parametrize(
+        ("backend_type", "authorized"),
+        [(BackendType.RUNPOD, True), (BackendType.NEBIUS, True), (BackendType.NEBIUS, False)],
+    )
     async def test_waits_for_verified_image_before_new_capacity_provider_call(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker, backend_type, authorized
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
@@ -903,23 +908,44 @@ class TestJobSubmittedWorker:
             fleet=fleet,
         )
         job = await create_job(session=session, run=run)
-        offer = get_instance_offer_with_availability(backend=BackendType.RUNPOD)
-
-        backend_mock = Mock()
-        backend_mock.TYPE = BackendType.RUNPOD
-        backend_mock.get_image_readiness_precondition.return_value = (
-            ResolvedHTTPImageReadinessConfig(
-                url="http://controller.local/v1/publications",
-                timeout_seconds=60,
-                credentials=HTTPBearerCredentials(bearer_token="secret"),
-            )
+        offer = get_instance_offer_with_availability(backend=backend_type)
+        guard = HTTPImageReadinessConfig(
+            url="http://controller.local/v1/publications", timeout_seconds=60
         )
-        compute_mock = Mock(spec=ComputeMockSpec)
-        backend_mock.compute.return_value = compute_mock
+        credentials = HTTPBearerCredentials(bearer_token="guard-secret")
+        if backend_type == BackendType.NEBIUS:
+            from dstack._internal.core.backends.nebius.backend import NebiusBackend
+            from dstack._internal.core.backends.nebius.models import (
+                NebiusConfig,
+                NebiusServiceAccountCreds,
+            )
+
+            backend_mock = NebiusBackend(
+                NebiusConfig(
+                    provisioning_precondition=guard,
+                    creds=NebiusServiceAccountCreds(
+                        service_account_id="account",
+                        public_key_id="key",
+                        private_key_content="fake",
+                        provisioning_precondition=credentials,
+                    ),
+                )
+            )
+            compute_mock = backend_mock.compute()
+            compute_mock.get_offers = Mock()
+            provider_call = compute_mock.create_instance = Mock()
+        else:
+            backend_mock = Mock()
+            backend_mock.TYPE = backend_type
+            backend_mock.get_image_readiness_precondition.return_value = (
+                ResolvedHTTPImageReadinessConfig(**guard.dict(), credentials=credentials)
+            )
+            compute_mock = Mock(spec=ComputeMockSpec)
+            backend_mock.compute.return_value = compute_mock
+            provider_call = compute_mock.run_job
         compute_mock.get_offers.return_value = [offer]
-        compute_mock.run_job.return_value = get_job_provisioning_data(
-            dockerized=True,
-            backend=BackendType.RUNPOD,
+        provider_call.return_value = get_job_provisioning_data(
+            dockerized=True, backend=backend_type
         )
 
         def response(state: str) -> httpx.Response:
@@ -937,8 +963,11 @@ class TestJobSubmittedWorker:
             patch(
                 "httpx.AsyncClient.get",
                 new_callable=AsyncMock,
-                side_effect=[response("copying"), response("verified")],
-            ),
+                side_effect=[
+                    response("copying" if authorized else "guard-secret"),
+                    response("verified") if authorized else httpx.Response(401),
+                ],
+            ) as get,
         ):
             await _process_job(session=session, worker=worker, job_model=job)
             job = await _get_job(session, job.id)
@@ -950,17 +979,29 @@ class TestJobSubmittedWorker:
             assert job.image_readiness is not None
             waiting = ImageReadinessSnapshot.parse_raw(job.image_readiness)
             assert waiting.state == ImageReadinessState.WAITING
-            compute_mock.run_job.assert_not_called()
+            assert waiting.backend == backend_type
+            assert waiting.digest == digest
+            assert "guard-secret" not in job.image_readiness
+            assert get.await_args.args[0].endswith(f"/carbonteq%2Fjob/sha256%3A{'a' * 64}")
+            assert get.await_args.kwargs["headers"] == {"Authorization": "Bearer guard-secret"}
+            provider_call.assert_not_called()
 
             await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
-        assert job.status == JobStatus.PROVISIONING
         assert job.image_readiness is not None
+        assert "guard-secret" not in job.image_readiness
         ready = ImageReadinessSnapshot.parse_raw(job.image_readiness)
-        assert ready.state == ImageReadinessState.READY
         assert ready.started_at == waiting.started_at
-        compute_mock.run_job.assert_called_once()
+        if authorized:
+            assert job.status == JobStatus.PROVISIONING
+            assert ready.state == ImageReadinessState.READY
+            provider_call.assert_called_once()
+        else:
+            assert job.status == JobStatus.TERMINATING
+            assert ready.state == ImageReadinessState.FAILED
+            assert ready.safe_code == "authorization-rejected"
+            provider_call.assert_not_called()
 
     async def test_multinode_master_reuses_placeholder_when_provisioning_falls_back_to_run_job(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker

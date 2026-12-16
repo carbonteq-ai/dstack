@@ -20,6 +20,10 @@ from dstack._internal.core.models.instances import (
     Resources,
 )
 from dstack._internal.core.models.placement import PlacementGroup, PlacementGroupProvisioningData
+from dstack._internal.core.models.provisioning_preconditions import (
+    HTTPBearerCredentials,
+    ResolvedHTTPImageReadinessConfig,
+)
 from dstack._internal.core.models.runs import JobProvisioningData
 from dstack._internal.server.background.pipeline_tasks.instances import InstanceWorker
 from dstack._internal.server.models import FleetModel, InstanceModel, PlacementGroupModel
@@ -52,6 +56,35 @@ async def _set_current_master_instance(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
 class TestCloudProvisioning:
+    async def test_skips_standalone_capacity_when_job_digest_is_required(
+        self, test_db, session: AsyncSession, worker: InstanceWorker
+    ):
+        project = await create_project(session=session)
+        instance = await create_instance(
+            session=session, project=project, status=InstanceStatus.PENDING
+        )
+        backend = Mock()
+        backend.TYPE = BackendType.NEBIUS
+        backend.get_image_readiness_precondition.return_value = ResolvedHTTPImageReadinessConfig(
+            url="https://controller.example/v1/publications",
+            credentials=HTTPBearerCredentials(bearer_token="guard-secret"),
+        )
+        compute = Mock(spec=ComputeMockSpec)
+        backend.compute.return_value = compute
+        compute.get_offers.return_value = [
+            get_instance_offer_with_availability(backend=BackendType.NEBIUS)
+        ]
+        with patch(
+            "dstack._internal.server.services.backends.get_project_backends",
+            return_value=[backend],
+        ):
+            await process_instance(session, worker, instance)
+        await session.refresh(instance)
+        backend.get_image_readiness_precondition.assert_called_once()
+        compute.create_instance.assert_not_called()
+        assert instance.status == InstanceStatus.TERMINATED
+        assert instance.termination_reason == InstanceTerminationReason.NO_OFFERS
+
     @pytest.mark.parametrize(
         ["cpus", "gpus", "requested_blocks", "expected_blocks"],
         [

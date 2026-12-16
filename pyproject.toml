@@ -265,7 +265,7 @@ oci = [
     "dstack[server]",
 ]
 nebius = [
-    "nebius>=0.3.4,<0.4",
+    "nebius>=0.6.52,<0.7",
     "dstack[server]",
 ]
 fluentbit = [

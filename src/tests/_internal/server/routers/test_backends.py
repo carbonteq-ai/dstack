@@ -282,6 +282,12 @@ class TestCreateBackend:
                     id="default",
                 ),
                 pytest.param(
+                    {"spot_only": True, "spot_max_price_per_gpu": 2.0},
+                    [_nebius_project()],
+                    None,
+                    id="spot-only",
+                ),
+                pytest.param(
                     {"regions": ["eu-north1"]},
                     [
                         _nebius_project(
@@ -401,7 +407,11 @@ class TestCreateBackend:
             if not error:
                 assert response.status_code == 200, response.json()
                 res = await session.execute(select(BackendModel))
-                assert len(res.scalars().all()) == 1
+                stored = json.loads(res.scalar_one().config)
+                assert stored["spot_only"] is config_extra.get("spot_only", False)
+                assert stored["spot_max_price_per_gpu"] == config_extra.get(
+                    "spot_max_price_per_gpu"
+                )
             else:
                 assert response.status_code == 400, response.json()
                 assert error in response.json()["detail"][0]["msg"]

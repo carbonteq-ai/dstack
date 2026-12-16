@@ -28,6 +28,9 @@ from dstack._internal.core.models.instances import (
     InstanceTerminationReason,
 )
 from dstack._internal.core.models.placement import PlacementGroupConfiguration, PlacementStrategy
+from dstack._internal.core.models.provisioning_preconditions import (
+    ResolvedHTTPImageReadinessConfig,
+)
 from dstack._internal.core.models.runs import JobProvisioningData
 from dstack._internal.server import settings as server_settings
 from dstack._internal.server.background.pipeline_tasks.base import NOW_PLACEHOLDER
@@ -125,6 +128,12 @@ async def create_cloud_instance(instance_model: InstanceModel) -> ProcessResult:
         backend, instance_offer = backend_with_instance_offer
 
         if instance_offer.backend not in BACKENDS_WITH_CREATE_INSTANCE_SUPPORT:
+            continue
+        # Standalone fleet capacity has no job image to verify. Guarded backends must
+        # provision through the submitted-job pipeline, which checks the resolved digest.
+        if isinstance(
+            backend.get_image_readiness_precondition(), ResolvedHTTPImageReadinessConfig
+        ):
             continue
         compute = backend.compute()
         assert isinstance(compute, ComputeWithCreateInstanceSupport)

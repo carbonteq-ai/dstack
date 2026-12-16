@@ -123,7 +123,10 @@ async def _probe(
         return ImageReadinessState.FAILED, "invalid-response"
     if document["state"] == config.ready_state:
         return ImageReadinessState.READY, None
-    return ImageReadinessState.WAITING, f"state-{document['state']}"
+    # The safe code is logged and persisted. Never reflect arbitrary controller data.
+    if document["state"] in {"pending", "queued", "copying", "verifying"}:
+        return ImageReadinessState.WAITING, f"state-{document['state']}"
+    return ImageReadinessState.WAITING, "not-ready"
 
 
 def _load_or_create_snapshot(

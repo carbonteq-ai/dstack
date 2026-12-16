@@ -10,7 +10,19 @@ from typing import Dict, Optional
 
 from nebius.aio.operation import Operation as SDKOperation
 from nebius.aio.service_error import RequestError, StatusCode
-from nebius.aio.token.renewable import OPTION_RENEW_REQUEST_TIMEOUT, OPTION_RENEW_SYNCHRONOUS
+from nebius.aio.token.options import OPTION_RENEW_REQUEST_TIMEOUT, OPTION_RENEW_SYNCHRONOUS
+from nebius.api.nebius.billing.v1 import (
+    ComputeInstanceSpec,
+    ComputeInstanceSpecV1,
+    CreatePricingPolicyRequest,
+    DeletePricingPolicyRequest,
+    GetPricingPolicyRequest,
+    MaxPriceV1,
+    PricingMethod,
+    PricingPolicy,
+    PricingPolicyServiceClient,
+    PricingPolicySpec,
+)
 from nebius.api.nebius.common.v1 import Operation, ResourceMetadata
 from nebius.api.nebius.compute.v1 import (
     AttachedDiskSpec,
@@ -23,6 +35,7 @@ from nebius.api.nebius.compute.v1 import (
     DiskServiceClient,
     DiskSpec,
     ExistingDisk,
+    FollowsSpotPriceSpec,
     GetInstanceRequest,
     GpuClusterServiceClient,
     GpuClusterSpec,
@@ -37,6 +50,7 @@ from nebius.api.nebius.compute.v1 import (
     PublicIPAddress,
     ResourcesSpec,
     SourceImageFamily,
+    SpotPricingPolicySpec,
 )
 from nebius.api.nebius.iam.v1 import (
     Container,
@@ -55,10 +69,11 @@ from dstack._internal.core.backends.nebius.models import (
     NebiusOfferBackendData,
     NebiusServiceAccountCreds,
 )
-from dstack._internal.core.errors import BackendError, NoCapacityError
+from dstack._internal.core.errors import BackendError, NoCapacityError, NotYetTerminated
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.utils.event_loop import DaemonEventLoop
 from dstack._internal.utils.logging import get_logger
+from dstack.version import __version__
 
 #
 # Guidelines on using the Nebius SDK:
@@ -68,6 +83,7 @@ from dstack._internal.utils.logging import get_logger
 LOOP = DaemonEventLoop()
 # Pass a timeout to all methods to avoid infinite waiting
 REQUEST_TIMEOUT = 10
+DELETE_DISK_TIMEOUT = 25
 # Pass REQUEST_AUTH_OPTIONS to all methods to avoid infinite retries in case of invalid credentials
 REQUEST_AUTH_OPTIONS = {
     OPTION_RENEW_SYNCHRONOUS: "true",
@@ -106,6 +122,7 @@ def make_sdk(creds: NebiusServiceAccountCreds) -> SDK:
             service_account_private_key_file_name=f.name,
             service_account_public_key_id=creds.public_key_id,
             service_account_id=creds.service_account_id,
+            user_agent_prefix=f"dstack/{__version__}",
         )
 
 
@@ -289,9 +306,52 @@ def create_disk(
 
 
 def delete_disk(sdk: SDK, disk_id: str) -> None:
-    LOOP.await_(
+    op = LOOP.await_(
         DiskServiceClient(sdk).delete(
             DeleteDiskRequest(id=disk_id),
+            per_retry_timeout=REQUEST_TIMEOUT,
+            auth_options=REQUEST_AUTH_OPTIONS,
+        )
+    )
+    # An accepted delete request can still fail while a detached disk is settling.
+    # Keep the termination record available to retry until deletion succeeds.
+    wait_for_operation(op, timeout=DELETE_DISK_TIMEOUT)
+    if not op.successful():
+        raise NotYetTerminated("Nebius boot disk deletion failed")
+
+
+def create_pricing_policy(
+    sdk: SDK, name: str, project_id: str, platform: str, max_price: str
+) -> SDKOperation[Operation]:
+    request = CreatePricingPolicyRequest(
+        metadata=ResourceMetadata(name=name, parent_id=project_id),
+        spec=PricingPolicySpec(
+            compute_instance_spec=ComputeInstanceSpec(v1=ComputeInstanceSpecV1(platform=platform)),
+            pricing=PricingMethod(max_price_v1=MaxPriceV1(max_price=max_price)),
+        ),
+    )
+    with wrap_capacity_errors():
+        return LOOP.await_(
+            PricingPolicyServiceClient(sdk).create(
+                request, per_retry_timeout=REQUEST_TIMEOUT, auth_options=REQUEST_AUTH_OPTIONS
+            )
+        )
+
+
+def get_pricing_policy(sdk: SDK, policy_id: str) -> PricingPolicy:
+    return LOOP.await_(
+        PricingPolicyServiceClient(sdk).get(
+            GetPricingPolicyRequest(id=policy_id),
+            per_retry_timeout=REQUEST_TIMEOUT,
+            auth_options=REQUEST_AUTH_OPTIONS,
+        )
+    )
+
+
+def delete_pricing_policy(sdk: SDK, policy_id: str) -> SDKOperation[Operation]:
+    return LOOP.await_(
+        PricingPolicyServiceClient(sdk).delete(
+            DeletePricingPolicyRequest(id=policy_id),
             per_retry_timeout=REQUEST_TIMEOUT,
             auth_options=REQUEST_AUTH_OPTIONS,
         )
@@ -309,6 +369,7 @@ def create_instance(
     disk_id: str,
     subnet_id: str,
     preemptible: bool,
+    pricing_policy_id: Optional[str],
     labels: Dict[str, str],
 ) -> SDKOperation[Operation]:
     client = InstanceServiceClient(sdk)
@@ -334,12 +395,16 @@ def create_instance(
                     public_ip_address=PublicIPAddress(static=True),
                 )
             ],
-            preemptible=PreemptibleSpec(
-                priority=1, on_preemption=PreemptibleSpec.PreemptionPolicy.STOP
-            )
+            preemptible=PreemptibleSpec(on_preemption=PreemptibleSpec.PreemptionPolicy.STOP)
             if preemptible
             else None,
             recovery_policy=InstanceRecoveryPolicy.FAIL if preemptible else None,
+            spot_pricing_policy=SpotPricingPolicySpec(id=pricing_policy_id)
+            if pricing_policy_id is not None
+            else None,
+            follows_spot_price=FollowsSpotPriceSpec()
+            if preemptible and pricing_policy_id is None
+            else None,
         ),
     )
     with wrap_capacity_errors():

@@ -31,6 +31,128 @@ published migration histories intact while restoring a single `head` target.
 
 ## Maintained delta
 
+### Enforce Nebius spot-only scheduling and per-GPU price limits
+
+Candidate on `codex/nebius-spot-policy`, based on
+`e6f7c578b8554e3e7f5e1aeebc10c3b4e2cd0c83`. This change has no live
+provisioning evidence. The previously qualified component
+commit remains `fcf257da683879bd93d863c1d870ae8b549ff8fb`.
+
+The base backend trusts the selected offer and sends a deprecated priority.
+It cannot enforce a backend-wide spot restriction or a maximum dynamic price.
+The [Nebius VM contract](https://docs.nebius.com/compute/virtual-machines/preemptible)
+requires a pricing choice. [Pricing policies](https://docs.nebius.com/signup-billing/manage-pricing-policy)
+bound the spot price per GPU-hour. See upstream
+[dynamic pricing](https://github.com/dstackai/dstack/pull/4328) and
+[RTX PRO 6000 platforms](https://github.com/dstackai/dstack/pull/4527).
+
+Under `src/dstack/_internal/core/backends/nebius/`, `models.py` adds two
+public settings shared by server YAML, the API, stored backend records and
+clients. Legacy records default to `spot_only: false` and no additional price
+limit. Set both fields on each restricted backend, for example
+
+```yaml
+spot_only: true
+spot_max_price_per_gpu: 2.0
+```
+
+`compute.py` filters the catalog and checks the offer again before placement
+or VM creation. It accepts x86 platforms including `gpu-rtx6000-a`, rejects
+on-demand offers in restricted mode and excludes flat-rate offers when a cap
+is configured. Dynamic spot offers round up to provider precision of USD 0.001
+per GPU before job price filtering. The policy binds the quoted per-GPU
+amount, which must fit the configured limit. This controls GPU charges only.
+Storage and networking may incur additional charges. Availability remains
+unknown until provider allocation. The restriction applies to newly
+provisioned resources. Do not reuse existing on-demand fleets for restricted
+workloads.
+
+`resources.py` uses the Nebius billing and compute v1 APIs. Each dynamic
+spot attempt creates a uniquely named policy in the selected project.
+Before disk creation, the adapter checks its ID, project, name, platform,
+USD currency, cap, state and scheduling permission. The VM request binds that
+policy with preemption STOP and recovery FAIL. A blocked policy yields no
+capacity. Flat-rate spot without a configured cap follows the provider price.
+Rollback and termination check policy ownership before deletion. Boot disk
+deletion waits for the provider operation to complete. A failed delete keeps
+normal termination retryable. The next attempt accepts an already removed
+disk and proceeds to clean up the policy. Legacy
+instance records contain only a boot disk ID and never delete policies.
+Delayed operations, interrupted provisioning or an ambiguous provider response
+can still leave resources behind. This branch lacks upstream orphan
+reconciliation. Inspect failed attempts for remaining VMs, disks and policies
+by project and exact resource identity before retrying cleanup.
+
+`pyproject.toml` requires Nebius SDK `>=0.6.52,<0.7`. The previous 0.3.101
+SDK cannot encode the policy. Validation used 0.6.52 and gpuhunt 0.1.27.
+The local `uv.lock` is ignored in this repository. The service account
+requires pricing policy create, get and delete permissions in addition to
+the existing cloud permissions. Use a USD billing account.
+
+Focused checks from the fork root in a server test environment
+
+```sh
+uv run --no-sync --with nebius==0.6.52 --with kubernetes --with oci python -m pytest -q \
+  src/tests/_internal/core/backends/nebius/test_compute.py \
+  src/tests/_internal/server/services/test_backend_configs.py::TestNebiusBackendConfig \
+  src/tests/_internal/server/routers/test_backends.py::TestCreateBackend::TestNebius \
+  src/tests/_internal/core/backends/runpod
+uv run --no-sync ruff check src/dstack/_internal/core/backends/nebius src/tests/_internal/core/backends/nebius
+uv run --no-sync ruff format --check src/dstack/_internal/core/backends/nebius src/tests/_internal/core/backends/nebius
+uv lock --check
+git diff --check
+```
+
+To run the PostgreSQL variants with the SQLite tests, supply a local
+Docker daemon and append `--runpostgres`. For the complete cloud
+provisioning module, include the AWS and GCP extras and replace the
+single cloud provisioning case below with its entire test file.
+This matrix passed all 174 tests including PostgreSQL and image readiness.
+SDK serialization was exercised with mocked provider calls. Qualify each
+target platform with an authorized bounded canary before general use.
+Verify the provider's pricing policy and VM, interruption
+behavior, and complete deletion of the VM, boot disk and policy. On rebase,
+reconcile upstream SDK changes, platform names, pricing precision and cleanup
+paths together. Retire this delta only when upstream enforces equivalent
+backend restrictions, including on direct provisioning, and these gates pass.
+
+### Verify Nebius job images before allocating capacity
+
+The same candidate extends the existing RunPod HTTP check to
+Nebius. Under `src/dstack/_internal/core/backends/nebius/`, `models.py`,
+`configurator.py` and `backend.py` accept a public `provisioning_precondition`
+with `type: http_image_readiness`, `url`, `timeout_seconds`,
+`request_timeout_seconds` and `ready_state` (default `verified`). Provide
+`creds.provisioning_precondition.bearer_token` alongside the service account
+fields or credentials filename. Configuration and credentials must appear
+together. The token belongs only in the encrypted backend auth record.
+
+The submitted-job scheduler checks the resolved repository and SHA-256
+digest before placement, pricing policy, disk or VM creation. Standalone
+fleet provisioning has no job image to verify. When enabled, the guard
+therefore excludes that backend from independent fleet allocations in
+`src/dstack/_internal/server/background/pipeline_tasks/instances/cloud_provisioning.py`.
+Use job-driven capacity with zero warm nodes. This is a scheduling constraint.
+Retained instances and direct low-level SDK calls do not pass through it.
+The shared `src/dstack/_internal/server/services/image_readiness.py` keeps
+unrecognized controller states out of persisted and logged status codes.
+
+For the focused matrix, append the following paths to the pytest command
+above. The tests use real Nebius configuration and job dispatch with mocked
+HTTP and provider calls. They cover a pending digest, success, rejected
+authorization, missing credentials, redaction and the independent fleet path.
+
+```text
+src/tests/_internal/server/services/test_image_readiness.py
+src/tests/_internal/server/background/pipeline_tasks/test_submitted_jobs.py::TestJobSubmittedWorker::test_waits_for_verified_image_before_new_capacity_provider_call
+src/tests/_internal/server/background/pipeline_tasks/test_instances/test_cloud_provisioning.py::TestCloudProvisioning::test_skips_standalone_capacity_when_job_digest_is_required
+```
+
+On rebase, retain both scheduler checks. Before live qualification, verify
+that the server reaches the authenticated controller for the exact digest,
+that a pending digest allocates no capacity and that the verified image
+pulls successfully on the new VM.
+
 ### Resolve on-demand RunPod GPU offers from live capacity
 
 Single-node on-demand GPU requests use the same bounded live RunPod discovery

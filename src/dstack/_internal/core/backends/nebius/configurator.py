@@ -17,6 +17,7 @@ from dstack._internal.core.backends.nebius.models import (
     NebiusCreds,
     NebiusServiceAccountCreds,
     NebiusStoredConfig,
+    resolve_provisioning_precondition,
 )
 from dstack._internal.core.backends.nebius.resources import get_all_infiniband_fabrics
 from dstack._internal.core.errors import BackendError, ServerClientError
@@ -33,6 +34,7 @@ class NebiusConfigurator(
     BACKEND_CLASS = NebiusBackend
 
     def validate_config(self, config: NebiusBackendConfigWithCreds, default_creds_enabled: bool):
+        resolve_provisioning_precondition(config)
         assert isinstance(config.creds, NebiusServiceAccountCreds)
         try:
             sdk = resources.make_sdk(config.creds)
@@ -72,6 +74,7 @@ class NebiusConfigurator(
     def create_backend(
         self, project_name: str, config: NebiusBackendConfigWithCreds
     ) -> BackendRecord:
+        resolve_provisioning_precondition(config)
         return BackendRecord(
             config=NebiusStoredConfig(
                 **NebiusBackendConfig.__response__.parse_obj(config).dict()

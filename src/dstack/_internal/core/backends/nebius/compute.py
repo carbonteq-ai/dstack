@@ -1,13 +1,18 @@
 import json
+import math
 import random
 import shlex
 import time
 from collections.abc import Iterable
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from functools import cached_property
 from typing import List, Optional
+from uuid import uuid4
 
+from gpuhunt import CPUArchitecture
 from nebius.aio.operation import Operation as SDKOperation
 from nebius.aio.service_error import RequestError, StatusCode
+from nebius.api.nebius.billing.v1 import PricingPolicy, PricingPolicyStatus
 from nebius.api.nebius.common.v1 import Operation
 from nebius.sdk import SDK
 
@@ -36,6 +41,7 @@ from dstack._internal.core.backends.nebius.models import (
 )
 from dstack._internal.core.errors import (
     BackendError,
+    NoCapacityError,
     NotYetTerminated,
     ProvisioningError,
 )
@@ -62,6 +68,7 @@ CONFIGURABLE_DISK_SIZE = Range[Memory](
     max=Memory.parse("8192GB"),  # max for the NETWORK_SSD disk type
 )
 WAIT_FOR_DISK_TIMEOUT = 20
+WAIT_FOR_PRICING_POLICY_TIMEOUT = 120
 WAIT_FOR_INSTANCE_TIMEOUT = 30
 WAIT_FOR_INSTANCE_UPDATE_INTERVAL = 2.5
 DELETE_INSTANCE_TIMEOUT = 25
@@ -84,6 +91,7 @@ SUPPORTED_PLATFORMS = [
     "gpu-l40s-a",
     "gpu-l40s-d",
     "gpu-rtx6000",
+    "gpu-rtx6000-a",
     "cpu-d3",
     "cpu-e2",
 ]
@@ -127,11 +135,39 @@ class NebiusCompute(
         offers = get_catalog_offers(
             backend=BackendType.NEBIUS,
             locations=list(self._region_to_project_id),
-            extra_filter=_supported_instances,
         )
-        return [
-            offer.with_availability(availability=InstanceAvailability.UNKNOWN) for offer in offers
-        ]
+        result = []
+        for offer in offers:
+            if not self._allows_offer(offer):
+                continue
+            # The provider accepts three decimals per GPU. Apply this before job price filters.
+            available = offer.with_availability(availability=InstanceAvailability.UNKNOWN)
+            if _needs_pricing_policy(offer):
+                available.price = float(_price_per_gpu(offer) * len(offer.instance.resources.gpus))
+            result.append(available)
+        return result
+
+    def _allows_offer(self, offer: InstanceOffer) -> bool:
+        if offer.backend != BackendType.NEBIUS or not _supported_instances(offer):
+            return False
+        if offer.instance.resources.spot is not True:
+            return not self.config.spot_only
+        if (
+            not offer.instance.name.startswith("gpu-")
+            or not offer.instance.resources.gpus
+            or not math.isfinite(offer.price)
+            or offer.price <= 0
+        ):
+            return False
+        cap = self.config.spot_max_price_per_gpu
+        if cap is None:
+            return True
+        return _needs_pricing_policy(offer) and _price_per_gpu(offer) <= Decimal(str(cap))
+
+    def _validate_offer(self, offer: InstanceOffer) -> None:
+        # A persisted or directly supplied offer may have bypassed the current catalog filters.
+        if not self._allows_offer(offer):
+            raise ProvisioningError("Offer violates the Nebius backend platform or spot policy")
 
     def get_offers_modifiers(
         self, requirements: Requirements, full_offers: bool
@@ -144,6 +180,7 @@ class NebiusCompute(
         instance_config: InstanceConfiguration,
         placement_group: Optional[PlacementGroup],
     ) -> JobProvisioningData:
+        self._validate_offer(instance_offer)
         # NOTE: This method can block for a long time as it waits for the boot disk to be created
         # and the instance to enter the STARTING state. This has to be done in create_instance so
         # that we can handle quota and availability errors that may occur even after creating an
@@ -171,16 +208,32 @@ class NebiusCompute(
             resource_tags=instance_config.tags,
         )
         labels = resources.filter_invalid_labels(labels)
-        create_disk_op = resources.create_disk(
-            sdk=self._sdk,
-            name=instance_name,
-            project_id=self._region_to_project_id[instance_offer.region],
-            size_mib=instance_offer.instance.resources.disk.size_mib,
-            image_family="ubuntu24.04-cuda13.0",
-            labels=labels,
-        )
+        project_id = self._region_to_project_id[instance_offer.region]
+        policy = None
+        create_disk_op = None
         create_instance_op = None
         try:
+            if _needs_pricing_policy(instance_offer):
+                policy_name = f"dstack{uuid4().hex}"
+                max_price = _price_per_gpu(instance_offer)
+                op = resources.create_pricing_policy(
+                    self._sdk, policy_name, project_id, platform, str(max_price)
+                )
+                policy = NebiusOwnedPricingPolicy(
+                    id=op.resource_id, name=policy_name, project_id=project_id
+                )
+                resources.wait_for_operation(op, timeout=WAIT_FOR_PRICING_POLICY_TIMEOUT)
+                if not op.successful():
+                    raise ProvisioningError("Nebius pricing policy creation failed")
+                policy.validate_price(self._sdk, platform, max_price)
+            create_disk_op = resources.create_disk(
+                sdk=self._sdk,
+                name=instance_name,
+                project_id=project_id,
+                size_mib=instance_offer.instance.resources.disk.size_mib,
+                image_family="ubuntu24.04-cuda13.0",
+                labels=labels,
+            )
             logger.debug("Blocking until disk %s is created", create_disk_op.resource_id)
             resources.wait_for_operation(create_disk_op, timeout=WAIT_FOR_DISK_TIMEOUT)
             if not create_disk_op.successful():
@@ -192,7 +245,7 @@ class NebiusCompute(
             create_instance_op = resources.create_instance(
                 sdk=self._sdk,
                 name=instance_name,
-                project_id=self._region_to_project_id[instance_offer.region],
+                project_id=project_id,
                 user_data=get_user_data(
                     instance_config.get_public_keys(),
                     backend_specific_commands=SETUP_COMMANDS,
@@ -203,30 +256,43 @@ class NebiusCompute(
                 disk_id=create_disk_op.resource_id,
                 subnet_id=self._get_subnet_id(instance_offer.region),
                 preemptible=instance_offer.instance.resources.spot,
+                pricing_policy_id=policy.id if policy is not None else None,
                 labels=labels,
             )
             _wait_for_instance(self._sdk, create_instance_op)
         except BaseException:
+            instance_deleted = create_instance_op is None
             if create_instance_op is not None:
                 try:
                     with resources.ignore_errors([StatusCode.NOT_FOUND]):
                         delete_instance_op = resources.delete_instance(
                             self._sdk, create_instance_op.resource_id
                         )
-                    resources.wait_for_operation(
-                        delete_instance_op, timeout=DELETE_INSTANCE_TIMEOUT
-                    )
+                        resources.wait_for_operation(
+                            delete_instance_op, timeout=DELETE_INSTANCE_TIMEOUT
+                        )
+                        if not delete_instance_op.successful():
+                            raise ProvisioningError("Nebius instance deletion failed")
+                    instance_deleted = True
                 except Exception as e:
                     logger.exception(
                         "Could not delete instance %s: %s", create_instance_op.resource_id, e
                     )
-            try:
-                with resources.ignore_errors([StatusCode.NOT_FOUND]):
-                    resources.delete_disk(self._sdk, create_disk_op.resource_id)
-            except Exception as e:
-                logger.exception(
-                    "Could not delete boot disk %s: %s", create_disk_op.resource_id, e
-                )
+            if create_disk_op is not None and instance_deleted:
+                try:
+                    with resources.ignore_errors([StatusCode.NOT_FOUND]):
+                        resources.delete_disk(self._sdk, create_disk_op.resource_id)
+                except Exception as e:
+                    logger.exception(
+                        "Could not delete boot disk %s: %s", create_disk_op.resource_id, e
+                    )
+            if policy is not None and instance_deleted:
+                try:
+                    policy.delete(self._sdk)
+                except Exception:
+                    logger.exception("Could not delete pricing policy %s", policy.id)
+            elif policy is not None:
+                logger.error("Keeping pricing policy %s until VM deletion is confirmed", policy.id)
             raise
         return JobProvisioningData(
             backend=instance_offer.backend,
@@ -238,7 +304,9 @@ class NebiusCompute(
             ssh_port=22,
             username="ubuntu",
             dockerized=True,
-            backend_data=NebiusInstanceBackendData(boot_disk_id=create_disk_op.resource_id).json(),
+            backend_data=NebiusInstanceBackendData(
+                boot_disk_id=create_disk_op.resource_id, pricing_policy=policy
+            ).json(),
         )
 
     def update_provisioning_data(
@@ -276,12 +344,15 @@ class NebiusCompute(
                 )
         with resources.ignore_errors([StatusCode.NOT_FOUND]):
             resources.delete_disk(self._sdk, backend_data_parsed.boot_disk_id)
+        if backend_data_parsed.pricing_policy is not None:
+            backend_data_parsed.pricing_policy.delete(self._sdk)
 
     def create_placement_group(
         self,
         placement_group: PlacementGroup,
         master_instance_offer: InstanceOffer,
     ) -> PlacementGroupProvisioningData:
+        self._validate_offer(master_instance_offer)
         assert placement_group.configuration.placement_strategy == PlacementStrategy.CLUSTER
         master_instance_offer_backend_data: NebiusOfferBackendData = (
             NebiusOfferBackendData.__response__.parse_obj(master_instance_offer.backend_data)
@@ -338,8 +409,57 @@ class NebiusCompute(
         )
 
 
+class NebiusOwnedPricingPolicy(CoreModel):
+    id: str
+    name: str
+    project_id: str
+
+    def _read(self, sdk: SDK) -> PricingPolicy:
+        policy = resources.get_pricing_policy(sdk, self.id)
+        if (
+            not self.id
+            or policy.metadata.id != self.id
+            or policy.metadata.parent_id != self.project_id
+            or policy.metadata.name != self.name
+        ):
+            raise ProvisioningError("Nebius pricing policy ownership mismatch")
+        return policy
+
+    def validate_price(self, sdk: SDK, platform: str, max_price: Decimal) -> None:
+        policy = self._read(sdk)
+        try:
+            actual = Decimal(policy.spec.pricing.max_price_v1.max_price)
+        except (InvalidOperation, AttributeError, TypeError):
+            raise ProvisioningError("Missing or invalid Nebius pricing policy price") from None
+        if (
+            not actual.is_finite()
+            or actual != max_price
+            or policy.status.currency != "USD"
+            or policy.spec.compute_instance_spec.v1.platform != platform
+            or policy.status.state != PricingPolicyStatus.State.STATE_ACTIVE
+        ):
+            raise ProvisioningError("Nebius pricing policy does not match the requested USD cap")
+        if policy.status.scheduling_state != (
+            PricingPolicyStatus.SchedulingState.SCHEDULING_STATE_ALLOWED
+        ):
+            raise NoCapacityError("Nebius spot pricing policy does not permit scheduling")
+
+    def delete(self, sdk: SDK) -> None:
+        with resources.ignore_errors([StatusCode.NOT_FOUND]):
+            policy = self._read(sdk)
+            if policy.status.running_vm_count:
+                raise NotYetTerminated("Waiting for Nebius pricing policy to become unused")
+            if policy.status.state == PricingPolicyStatus.State.STATE_DELETING:
+                raise NotYetTerminated("Waiting for Nebius pricing policy deletion")
+            op = resources.delete_pricing_policy(sdk, self.id)
+            resources.wait_for_operation(op, timeout=DELETE_INSTANCE_TIMEOUT)
+            if not op.successful():
+                raise NotYetTerminated("Nebius pricing policy deletion failed")
+
+
 class NebiusInstanceBackendData(CoreModel):
     boot_disk_id: str
+    pricing_policy: Optional[NebiusOwnedPricingPolicy] = None
 
     @classmethod
     def load(cls, raw: Optional[str]) -> "NebiusInstanceBackendData":
@@ -396,5 +516,21 @@ def _wait_for_instance(sdk: SDK, op: SDKOperation[Operation]) -> None:
 
 
 def _supported_instances(offer: InstanceOffer) -> bool:
-    platform, _ = offer.instance.name.split()
-    return platform in SUPPORTED_PLATFORMS
+    parts = offer.instance.name.split()
+    return (
+        len(parts) == 2
+        and parts[0] in SUPPORTED_PLATFORMS
+        and offer.instance.resources.cpu_arch in (None, CPUArchitecture.X86)
+    )
+
+
+def _needs_pricing_policy(offer: InstanceOffer) -> bool:
+    return (
+        offer.instance.resources.spot
+        and offer.backend_data.get("is_preemptible_flat_rate") is not True
+    )
+
+
+def _price_per_gpu(offer: InstanceOffer) -> Decimal:
+    price = Decimal(str(offer.price)) / len(offer.instance.resources.gpus)
+    return price.quantize(Decimal("0.001"), rounding=ROUND_CEILING)
