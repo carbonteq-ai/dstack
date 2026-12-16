@@ -345,8 +345,22 @@ class TestNebiusCompute:
         provider.disks.create.assert_not_called()
         provider.policies.delete.assert_called_once()
 
-    def test_wrong_currency_stops_before_disk(self, backend, provider):
-        provider.status.currency = "EUR"
+    def test_provider_currency_and_normalized_decimal(self, backend, provider):
+        provider.status.currency = "usd"
+        read_policy = provider.policies.get.side_effect
+
+        def normalized_price(*args, **kwargs):
+            policy = read_policy(*args, **kwargs)
+            policy.spec.pricing.max_price_v1.max_price = "1.38"
+            return policy
+
+        provider.policies.get.side_effect = normalized_price
+        backend.create_instance(_offer("gpu-rtx6000-a", price=1.38), CONFIG, None)
+        provider.instances.create.assert_called_once()
+
+    @pytest.mark.parametrize("currency", ["EUR", "eur", "", "usd ", "usdt"])
+    def test_wrong_currency_stops_before_disk(self, backend, provider, currency):
+        provider.status.currency = currency
         with pytest.raises(ProvisioningError, match="USD"):
             backend.create_instance(_offer(), CONFIG, None)
         provider.disks.create.assert_not_called()

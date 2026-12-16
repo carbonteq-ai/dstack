@@ -434,7 +434,7 @@ class NebiusOwnedPricingPolicy(CoreModel):
         if (
             not actual.is_finite()
             or actual != max_price
-            or policy.status.currency != "USD"
+            or policy.status.currency.lower() != "usd"
             or policy.spec.compute_instance_spec.v1.platform != platform
             or policy.status.state != PricingPolicyStatus.State.STATE_ACTIVE
         ):
